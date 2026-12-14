@@ -9,8 +9,9 @@ const os = require('os');
 
 const TARGET_PATH = '/content/dam/dx_eitsalat_ae';
 
-// aemaccess: SERVER IP - TIMESTAMP "METHOD PATH HTTP/x" STATUS BYTES "-" "UA"
-const ACCESS_RE = /^(\S+) (\S+) \S+ (\d+\/\w+\/\d+:\d+:\d+:\d+ [+-]\d+) "(\w+) (\S+) HTTP\/[\d.]+" (\d+) (\d+) "[^"]*" "(.+)"$/;
+// aemaccess: SERVER IP - TIMESTAMP "METHOD PATH HTTP/x" STATUS BYTES "-" "UA" [requestid:...](optional)
+// bytes can be "-" for redirects
+const ACCESS_RE = /^(\S+) (\S+) \S+ (\d+\/\w+\/\d+:\d+:\d+:\d+ [+-]\d+) "(\w+) (\S+) HTTP\/[\d.]+" (\d+) (\d+|-) "[^"]*" "(.+?)"(?: \[[^\]]+\])*$/;
 
 // aemrequest: TIMESTAMP [REQID] -> METHOD PATH HTTP/x [SERVER]
 const REQUEST_RE = /^(\d+\/\w+\/\d+:\d+:\d+:\d+ [+-]\d+) \[(\d+)\] -> (\w+) (\S+) HTTP\/[\d.]+ \[([^\]]+)\]/;
@@ -34,28 +35,41 @@ async function detectFormat(logFilePath) {
         const rl = readline.createInterface({ input: openLogStream(logFilePath), crlfDelay: Infinity });
         rl.once('line', line => {
             rl.close();
-            resolve(line.includes(' -> ') || line.includes(' <- ') ? 'request' : 'access');
+            if (line.includes(' -> ') || line.includes(' <- ')) return resolve('request');
+            if (line.trimStart().startsWith('{')) {
+                try {
+                    const obj = JSON.parse(line);
+                    if (obj.msg) return resolve('access-json');   // aemaccess JSON wrapper
+                    if (obj.url) return resolve('cdn-json');      // CDN JSON
+                } catch {}
+            }
+            resolve('access');
         });
     });
 }
 
 async function processAccessLog(logFilePath, outputDir) {
     const csvPath = path.join(outputDir, `${logBaseName(logFilePath)}.csv`);
-    const rows = ['Server,IP,Timestamp,Method,Path,Status,Bytes,User-Agent'];
-    let matchCount = 0;
+    const pathHits = new Map();
+    let totalMatches = 0;
 
     const rl = readline.createInterface({ input: openLogStream(logFilePath), crlfDelay: Infinity });
     for await (const line of rl) {
         if (!line.includes(TARGET_PATH)) continue;
         const m = line.match(ACCESS_RE);
         if (!m) continue;
-        const [, server, ip, timestamp, method, reqPath, status, bytes, ua] = m;
-        rows.push([server, ip, `"${timestamp}"`, method, `"${reqPath}"`, status, bytes, `"${ua.replace(/"/g, '""')}"`].join(','));
-        matchCount++;
+        const reqPath = m[5];
+        pathHits.set(reqPath, (pathHits.get(reqPath) || 0) + 1);
+        totalMatches++;
     }
 
+    const rows = ['Path,Hits'];
+    [...pathHits.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .forEach(([p, hits]) => rows.push(`"${p}",${hits}`));
+
     fs.writeFileSync(csvPath, rows.join('\n'), 'utf8');
-    console.log(`  ${matchCount} matching entries → ${csvPath}`);
+    console.log(`  Total matches: ${totalMatches} | Unique paths: ${pathHits.size} → ${csvPath}`);
 }
 
 async function collectResponses(logFilePath) {
@@ -92,14 +106,67 @@ async function processRequestLog(logFilePath, outputDir) {
     console.log(`  ${matchCount} matching entries → ${csvPath}`);
 }
 
+async function processAccessJsonLog(logFilePath, outputDir) {
+    const csvPath = path.join(outputDir, `${logBaseName(logFilePath)}.csv`);
+    const pathHits = new Map();
+    let totalMatches = 0;
+
+    const rl = readline.createInterface({ input: openLogStream(logFilePath), crlfDelay: Infinity });
+    for await (const line of rl) {
+        if (!line.includes(TARGET_PATH)) continue;
+        let msg;
+        try { msg = JSON.parse(line).msg; } catch { continue; }
+        if (!msg) continue;
+        const m = msg.match(ACCESS_RE);
+        if (!m) continue;
+        const reqPath = m[5];
+        pathHits.set(reqPath, (pathHits.get(reqPath) || 0) + 1);
+        totalMatches++;
+    }
+
+    const rows = ['Path,Hits'];
+    [...pathHits.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .forEach(([p, hits]) => rows.push(`"${p}",${hits}`));
+
+    fs.writeFileSync(csvPath, rows.join('\n'), 'utf8');
+    console.log(`  Total matches: ${totalMatches} | Unique paths: ${pathHits.size} → ${csvPath}`);
+}
+
+async function processCdnLog(logFilePath, outputDir) {
+    const csvPath = path.join(outputDir, `${logBaseName(logFilePath)}.csv`);
+    const pathHits = new Map();
+    let totalMatches = 0;
+
+    const rl = readline.createInterface({ input: openLogStream(logFilePath), crlfDelay: Infinity });
+    for await (const line of rl) {
+        if (!line.includes(TARGET_PATH)) continue;
+        let obj;
+        try { obj = JSON.parse(line); } catch { continue; }
+        const url = obj.url;
+        if (!url || !url.includes(TARGET_PATH)) continue;
+        // strip query string for grouping
+        const cleanUrl = url.includes('?') ? url.slice(0, url.indexOf('?')) : url;
+        pathHits.set(cleanUrl, (pathHits.get(cleanUrl) || 0) + 1);
+        totalMatches++;
+    }
+
+    const rows = ['Path,Hits'];
+    [...pathHits.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .forEach(([p, hits]) => rows.push(`"${p}",${hits}`));
+
+    fs.writeFileSync(csvPath, rows.join('\n'), 'utf8');
+    console.log(`  Total matches: ${totalMatches} | Unique paths: ${pathHits.size} → ${csvPath}`);
+}
+
 async function processLogFile(logFilePath, outputDir) {
     const format = await detectFormat(logFilePath);
     console.log(`  Format detected: ${format}`);
-    if (format === 'access') {
-        await processAccessLog(logFilePath, outputDir);
-    } else {
-        await processRequestLog(logFilePath, outputDir);
-    }
+    if (format === 'access')      await processAccessLog(logFilePath, outputDir);
+    else if (format === 'access-json') await processAccessJsonLog(logFilePath, outputDir);
+    else if (format === 'cdn-json')    await processCdnLog(logFilePath, outputDir);
+    else                               await processRequestLog(logFilePath, outputDir);
 }
 
 function findLogFiles(dir) {
@@ -118,9 +185,14 @@ function findLogFiles(dir) {
 async function extractAndProcess(inputPath, outputDir) {
     const ext = inputPath.toLowerCase();
 
-    // .gz — stream directly, no temp dir needed
+    // plain .log — read directly
+    if (ext.endsWith('.log')) {
+        await processLogFile(inputPath, outputDir);
+        return;
+    }
+
+    // .gz — stream directly through gunzip, no temp dir needed
     if (ext.endsWith('.gz') && !ext.endsWith('.tar.gz')) {
-        console.log(`Processing: ${path.basename(inputPath)}`);
         await processLogFile(inputPath, outputDir);
         return;
     }
@@ -151,20 +223,36 @@ async function main() {
     const inputPath = process.argv[2];
 
     if (!inputPath) {
-        console.error('Usage: node src/dam-log-extract.js <path-to-log.gz-or-.zip>');
+        console.error('Usage: node src/dam-log-extract.js <file.log.gz|file.zip|folder>');
         process.exit(1);
     }
 
     if (!fs.existsSync(inputPath)) {
-        console.error(`File not found: ${inputPath}`);
+        console.error(`Path not found: ${inputPath}`);
         process.exit(1);
     }
 
-    const outputDir = path.dirname(path.resolve(inputPath));
-    console.log(`Extracting: ${inputPath}`);
+    const resolved = path.resolve(inputPath);
+    const stat = fs.statSync(resolved);
 
-    await extractAndProcess(inputPath, outputDir);
-    console.log('Done.');
+    if (stat.isDirectory()) {
+        const logFiles = findLogFiles(resolved);
+        if (logFiles.length === 0) {
+            console.error('No .log or .log.gz files found in folder.');
+            process.exit(1);
+        }
+        console.log(`Found ${logFiles.length} log file(s) in ${resolved}`);
+        for (const logFile of logFiles) {
+            console.log(`\nProcessing: ${path.basename(logFile)}`);
+            await extractAndProcess(logFile, resolved);
+        }
+    } else {
+        const outputDir = path.dirname(resolved);
+        console.log(`Processing: ${path.basename(resolved)}`);
+        await extractAndProcess(resolved, outputDir);
+    }
+
+    console.log('\nDone.');
 }
 
 main().catch(err => {
